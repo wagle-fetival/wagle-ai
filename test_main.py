@@ -68,3 +68,37 @@ def test_moderate_error_passes():
     main.classifier = FakeClassifier(error=RuntimeError("boom"))
     response = test_client.post("/moderate", json={"text": "아무 문장"})
     assert response.json()["blocked"] is False
+
+
+def test_soften_praise_changes_praise():
+    assert "미친" not in main.soften_praise("와 이 부스 미친 맛이다")
+    assert "미쳤" not in main.soften_praise("미쳤다 개쩐다")
+    assert "쩐다" not in main.soften_praise("미쳤다 개쩐다")
+    assert "지린" not in main.soften_praise("진짜 지린다")
+
+
+def test_soften_praise_keeps_insults():
+    assert "미친놈" in main.soften_praise("저 미친놈 뭐야")
+    assert "미친 새끼" in main.soften_praise("저 미친 새끼")
+    assert "수준 떨어지네" in main.soften_praise("수준 떨어지네")
+
+
+def test_soften_praise_keeps_normal_sentence():
+    assert main.soften_praise("떡볶이 부스 줄 너무 길어요") == "떡볶이 부스 줄 너무 길어요"
+    assert main.soften_praise("개가 귀엽다") == "개가 귀엽다"
+
+
+class RecordingClassifier:
+    def __init__(self):
+        self.seen = None
+
+    def scores(self, text):
+        self.seen = text
+        return {"악플/욕설": 0.01, "clean": 0.99}
+
+
+def test_moderate_sends_softened_text_to_model():
+    recorder = RecordingClassifier()
+    main.classifier = recorder
+    test_client.post("/moderate", json={"text": "와 이 부스 미친 맛이다"})
+    assert "미친" not in recorder.seen
