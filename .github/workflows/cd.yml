@@ -1,0 +1,121 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-school-server
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test
+        run: |
+          pip install -r requirements.txt pytest httpx
+          SKIP_MODEL_LOAD=1 pytest -q
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check secrets
+        env:
+          H: ${{ secrets.SSH_HOST }}
+          P: ${{ secrets.SSH_PORT }}
+          U: ${{ secrets.SSH_USER }}
+          W: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          for v in H P U W; do
+            if [ -z "${!v}" ]; then
+              echo "::error::SSH secret이 비어 있습니다 ($v)"
+              exit 1
+            fi
+          done
+
+      - name: Deploy to school server
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          port: ${{ secrets.SSH_PORT }}
+          username: ${{ secrets.SSH_USER }}
+          password: ${{ secrets.SSH_PASSWORD }}
+          timeout: 60s
+          command_timeout: 40m
+          script: |
+            set -euo pipefail
+
+            APP_DIR=~/wagle-ai
+            REPO=https://github.com/${{ github.repository }}.git
+            BRANCH=main
+            IMAGE=wagle-ai
+
+            if ! sudo -n true 2>/dev/null; then
+              echo "sudo가 비밀번호를 요구합니다. 배포 중단"
+              exit 1
+            fi
+
+            if ! sudo docker network inspect wagle-server_default >/dev/null 2>&1; then
+              echo "백엔드 네트워크(wagle-server_default)가 없습니다. 백엔드를 먼저 띄워주세요"
+              exit 1
+            fi
+
+            if [ ! -d "$APP_DIR/.git" ]; then
+              git clone -b "$BRANCH" "$REPO" "$APP_DIR"
+            fi
+            cd "$APP_DIR"
+            git fetch origin "$BRANCH"
+            git checkout -f "$BRANCH"
+            git reset --hard "origin/$BRANCH"
+            echo "배포 커밋: $(git log -1 --oneline)"
+
+            if [ ! -f .env ]; then
+              echo "MODEL_THRESHOLD=0.5" > .env
+            fi
+            sed -i 's/\r$//' .env
+
+            HAS_PREV=false
+            if sudo docker image inspect "$IMAGE:latest" >/dev/null 2>&1; then
+              sudo docker tag "$IMAGE:latest" "$IMAGE:previous"
+              HAS_PREV=true
+            fi
+
+            sudo docker compose build ai
+            sudo docker compose up -d --force-recreate ai
+
+            OK=false
+            for i in $(seq 1 24); do
+              if sudo docker exec wagle-ai python -c "import json,urllib.request; assert json.load(urllib.request.urlopen('http://localhost:8000/health', timeout=3))['model']" 2>/dev/null; then
+                OK=true
+                echo "응답 확인"
+                break
+              fi
+              echo "대기 중... ($i/24)"
+              sleep 5
+            done
+
+            if [ "$OK" != "true" ]; then
+              sudo docker logs wagle-ai --tail 50 || true
+              if [ "$HAS_PREV" = "true" ]; then
+                echo "== 이전 버전으로 롤백 =="
+                sudo docker tag "$IMAGE:previous" "$IMAGE:latest"
+                sudo docker compose up -d --no-build --force-recreate ai
+              fi
+              exit 1
+            fi
+
+            sudo docker image prune -f
+            sudo docker ps

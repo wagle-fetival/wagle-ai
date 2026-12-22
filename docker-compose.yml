@@ -1,0 +1,15 @@
+services:
+  ai:
+    build: .
+    image: wagle-ai
+    container_name: wagle-ai
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Seoul
+    restart: always
+
+networks:
+  default:
+    name: wagle-server_default
+    external: true
